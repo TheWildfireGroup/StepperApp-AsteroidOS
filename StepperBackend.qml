@@ -1,16 +1,48 @@
+// StepperBackend.qml
+// Backend logic for step counting using QML sensors and modular state machine.
+// - Handles sensor input, debounces data, and delegates step detection to StepStateMachine.
+// - Exposes configurable properties for thresholds and logging.
+// - Designed for separation of concerns and easy extension.
+//
+// Properties:
+//   stepThreshold: double, sensitivity for step detection
+//   inactivityTimeThreshold: int, time before lowering data rate
+//   logFilePath: string, where to log errors
+// Signals:
+//   stepThresholdChanged, inactivityTimeThresholdChanged: notify changes from UI
+// Usage:
+//   Used as a singleton backend for UI and settings, with all logic decoupled from UI layer.
 import QtQuick 2.0
 import org.asteroidos 1.0
 
 Item {
     id: stepCounterBackend
 
+    // Configurable log file path
+    property string logFilePath: "/tmp/stepper_error.log"
+
+    // Exposed properties for settings, with NOTIFY signals
+    property double stepThreshold: 1.5
+    signal stepThresholdChanged(double newThreshold)
+    property int inactivityTimeThreshold: 60
+    signal inactivityTimeThresholdChanged(int newThreshold)
+
+    // Moving average buffer for acceleration
+    property var accelBuffer: []
+    property int accelBufferSize: 5
+
+    // State machine component
+    StepStateMachine {
+        id: stepStateMachine
+        stepThreshold: stepCounterBackend.stepThreshold
+        rotationThreshold: stepCounterBackend.rotationThreshold
+        onStepDetected: stepCounterBackend.stepCount++
+    }
+
     property int stepCount: 0
     property double previousAcceleration: 0.0
-    property double stepThreshold: 1.5
-    property string state: "Idle"
     property double rotationThreshold: 1.0
     property int inactivityTime: 0
-    property int inactivityTimeThreshold: 60
 
     Timer {
         id: inactivityTimer
@@ -27,44 +59,22 @@ Item {
     MotionSensor {
         id: motionSensor
         active: true
-        dataRate: 50 // Increase the initial sampling rate
+        dataRate: 50
         onErrorChanged: {
             var errorText = "MotionSensor error: " + error;
-            console.error(errorText);
-            Qt.appendToFile("/home/nemo/error.log", errorText + "\n");
+            stepCounterBackend.logError(errorText);
         }
         onReadingChanged: {
             var acceleration = Math.sqrt(Math.pow(reading.acceleration.x, 2) +
                                          Math.pow(reading.acceleration.y, 2) +
                                          Math.pow(reading.acceleration.z, 2));
-
-            if (Math.abs(acceleration - previousAcceleration) > stepThreshold) {
-                stepCounterBackend.inactivityTime = 0;
-                if (!inactivityTimer.running) inactivityTimer.start();
-                motionSensor.dataRate = 50; // Increase the sampling rate
-            }
-
-            // State machine for step detection
-            switch (state) {
-                case "Idle":
-                    if (acceleration > stepThreshold) state = "StepStarted";
-                    break;
-                case "StepStarted":
-                    if (acceleration < -stepThreshold) state = "StepFinished";
-                    break;
-                case "StepFinished":
-                    if (acceleration > -stepThreshold) {
-                        state = "Idle";
-                        if (!gyroscopeSensor.available || Math.abs(gyroscopeSensor.reading.y) < rotationThreshold) {
-                            if (!heartRateSensor.available || heartRateSensor.reading.bpm > 100) {
-                                stepCounterBackend.stepCount++;
-                            }
-                        }
-                    }
-                    break;
-            }
-
-            previousAcceleration = acceleration;
+            // Moving average filter
+            stepCounterBackend.accelBuffer.push(acceleration);
+            if (stepCounterBackend.accelBuffer.length > stepCounterBackend.accelBufferSize)
+                stepCounterBackend.accelBuffer.shift();
+            var avgAccel = stepCounterBackend.accelBuffer.reduce(function(a, b) { return a + b; }, 0) / stepCounterBackend.accelBuffer.length;
+            // Send filtered value to state machine
+            stepStateMachine.processAcceleration(avgAccel, gyroscopeSensor.reading.y, heartRateSensor.reading.bpm);
         }
     }
 
@@ -73,8 +83,7 @@ Item {
         active: true
         onErrorChanged: {
             var errorText = "GyroscopeSensor error: " + error;
-            console.error(errorText);
-            Qt.appendToFile("/home/nemo/error.log", errorText + "\n");
+            stepCounterBackend.logError(errorText);
         }
     }
 
@@ -83,8 +92,7 @@ Item {
         active: true
         onErrorChanged: {
             var errorText = "HeartRateSensor error: " + error;
-            console.error(errorText);
-            Qt.appendToFile("/home/nemo/error.log", errorText + "\n");
+            stepCounterBackend.logError(errorText);
         }
     }
 
@@ -93,26 +101,41 @@ Item {
         active: true
         onErrorChanged: {
             var errorText = "PressureSensor error: " + error;
-            console.error(errorText);
-            Qt.appendToFile("/home/nemo/error.log", errorText + "\n");
+            stepCounterBackend.logError(errorText);
         }
     }
 
     Settings {
         id: settings
-        property alias stepCount: stepCounterBackend.stepCount
         onErrorChanged: {
             var errorText = "Settings error: " + error;
+            stepCounterBackend.logError(errorText);
+        }
+    }
+
+    // Listen for threshold changes from settings
+    Connections {
+        target: settings
+        onStepThresholdChanged: stepCounterBackend.stepThresholdChanged(arguments[0])
+        onInactivityTimeThresholdChanged: stepCounterBackend.inactivityTimeThresholdChanged(arguments[0])
+    }
+
+    // Replace direct error logging with configurable path
+    function logError(errorText) {
+        try {
+            Qt.appendToFile(logFilePath, errorText + "\n");
+        } catch (e) {
             console.error(errorText);
-            Qt.appendToFile("/home/nemo/error.log", errorText + "\n");
         }
     }
 
     Component.onDestruction: {
+        // Save step count to settings
         settings.stepCount = stepCounterBackend.stepCount;
     }
 
     Component.onCompleted: {
+        // Load step count from settings
         stepCounterBackend.stepCount = settings.stepCount;
     }
 }
